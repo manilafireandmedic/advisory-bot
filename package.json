@@ -1,0 +1,16 @@
+{
+  "name": "advisory-team-discord-bot",
+  "version": "1.0.0",
+  "description": "Posts Advisory Team site activity (applicants, knowledge tests, interviews, LOA, roster, resignations, infractions) to Discord.",
+  "type": "module",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js",
+    "dry": "DRY_RUN=1 node bot.js"
+  },
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "discord.js": "^14.16.0",
+    "dotenv": "^16.4.5"
+  }
+}
