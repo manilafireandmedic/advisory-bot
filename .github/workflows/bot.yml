@@ -1,0 +1,62 @@
+name: Advisory bot
+
+on:
+  schedule:
+    # Every 10 minutes. GitHub may run it a few minutes late.
+    # PRIVATE repo? Use '*/30 * * * *' so you stay inside the free minutes.
+    - cron: '*/10 * * * *'
+  workflow_dispatch:   # lets you press "Run workflow" manually
+
+# Never run two checks at once (would cause duplicate posts).
+concurrency:
+  group: advisory-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install
+        run: npm install --omit=dev --no-audit --no-fund
+
+      # The bot remembers what it already announced in state.json.
+      # The cache carries that file from one run to the next.
+      - name: Restore memory
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: bot-state-${{ github.run_id }}
+          restore-keys: bot-state-
+
+      - name: Check the site and post to Discord
+        run: node bot.js
+        env:
+          RUN_ONCE: '1'
+          STATE_FILE: state.json
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
+          LOG_CHANNEL_ID: ${{ secrets.LOG_CHANNEL_ID }}
+          CH_APPLICANTS: ${{ secrets.CH_APPLICANTS }}
+          CH_KNOWLEDGE_TEST: ${{ secrets.CH_KNOWLEDGE_TEST }}
+          CH_INTERVIEW: ${{ secrets.CH_INTERVIEW }}
+          CH_LOA: ${{ secrets.CH_LOA }}
+          CH_ROSTER: ${{ secrets.CH_ROSTER }}
+          CH_RESIGNATIONS: ${{ secrets.CH_RESIGNATIONS }}
+          CH_INFRACTIONS: ${{ secrets.CH_INFRACTIONS }}
+          PING_ROLE_ID: ${{ secrets.PING_ROLE_ID }}
+          CONVEX_URL: ${{ secrets.CONVEX_URL }}
+          BOT_EMAIL: ${{ secrets.BOT_EMAIL }}
+          BOT_PASSWORD: ${{ secrets.BOT_PASSWORD }}
+
+      - name: Save memory
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: bot-state-${{ github.run_id }}
