@@ -16,7 +16,7 @@
  */
 import 'dotenv/config';
 import fs from 'node:fs';
-import { Client, Events, GatewayIntentBits, EmbedBuilder } from 'discord.js';
+import { Client, Events, GatewayIntentBits, EmbedBuilder, REST, Routes } from 'discord.js';
 
 const env = process.env;
 const CONVEX_URL = (env.CONVEX_URL || 'https://quaint-basilisk-892.convex.cloud').replace(/\/$/, '');
@@ -25,6 +25,8 @@ const STATE_FILE = env.STATE_FILE || './state.json';
 const DRY = env.DRY_RUN === '1';
 const BACKFILL = env.BACKFILL === '1';
 const PING_ROLE = env.PING_ROLE_ID || '';
+// RUN_ONCE=1: check once, post, and exit (for GitHub Actions / cron). No always-on connection.
+const ONCE = env.RUN_ONCE === '1';
 
 const CHANNELS = {
   applicants: env.CH_APPLICANTS,
@@ -237,21 +239,27 @@ const E = {
 /* ───────────────────────── Sending ───────────────────────── */
 
 let client = null;
+let rest = null; // used in RUN_ONCE mode (posts through Discord's REST API, no gateway login)
+let failures = 0;
 
 /** Returns true when the event is handled (sent, or intentionally skipped), false to retry next poll. */
 async function emit(key, embed, content) {
   if (DRY) { console.log(`[DRY → ${key}]`, JSON.stringify(embed.toJSON())); return true; }
   const id = channelFor(key);
   if (!id) { warnOnce('nochan:' + key, `No channel configured for "${key}" events; skipping them.`); return true; }
+  const allowed = content && PING_ROLE ? { roles: [PING_ROLE] } : { parse: [] };
   try {
-    const ch = await client.channels.fetch(id);
-    await ch.send({
-      content: content || undefined,
-      embeds: [embed],
-      allowedMentions: content && PING_ROLE ? { roles: [PING_ROLE] } : { parse: [] },
-    });
+    if (rest) {
+      await rest.post(Routes.channelMessages(id), {
+        body: { content: content || undefined, embeds: [embed.toJSON()], allowed_mentions: allowed },
+      });
+    } else {
+      const ch = await client.channels.fetch(id);
+      await ch.send({ content: content || undefined, embeds: [embed], allowedMentions: allowed });
+    }
     return true;
   } catch (e) {
+    failures++;
     console.error(`Could not post to ${key} channel (${id}): ${e.message}`);
     return false;
   }
@@ -360,13 +368,24 @@ async function main() {
 
   if (!DRY) {
     if (!env.DISCORD_TOKEN) throw new Error('DISCORD_TOKEN is required.');
-    client = new Client({ intents: [GatewayIntentBits.Guilds] });
-    client.once(Events.ClientReady, (c) => console.log(`Discord: logged in as ${c.user.tag}`));
-    await client.login(env.DISCORD_TOKEN);
+    if (ONCE) {
+      rest = new REST({ version: '10', api: env.DISCORD_API || 'https://discord.com/api' }).setToken(env.DISCORD_TOKEN);
+    } else {
+      client = new Client({ intents: [GatewayIntentBits.Guilds] });
+      client.once(Events.ClientReady, (c) => console.log(`Discord: logged in as ${c.user.tag}`));
+      await client.login(env.DISCORD_TOKEN);
+    }
     for (const [key] of Object.entries(CHANNELS)) {
       if (!channelFor(key)) console.warn(`Note: no channel for "${key}" events (set CH_* or LOG_CHANNEL_ID).`);
     }
   }
+
+  if (ONCE) {
+    await poll();
+    console.log(`Check complete${failures ? ` (${failures} message(s) failed and will be retried next run)` : ''}.`);
+    process.exit(failures ? 1 : 0);
+  }
+
   console.log(`Watching every ${POLL_MS / 1000}s${BACKFILL ? ' (BACKFILL on)' : ''}${DRY ? ' (DRY RUN)' : ''}.`);
   loop();
 }
