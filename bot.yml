@@ -49,6 +49,8 @@ jobs:
           CH_ROSTER: ${{ secrets.CH_ROSTER }}
           CH_RESIGNATIONS: ${{ secrets.CH_RESIGNATIONS }}
           CH_INFRACTIONS: ${{ secrets.CH_INFRACTIONS }}
+          CH_ANNOUNCEMENTS: ${{ secrets.CH_ANNOUNCEMENTS }}
+          CH_GENERAL: ${{ secrets.CH_GENERAL }}
           PING_ROLE_ID: ${{ secrets.PING_ROLE_ID }}
           LOGO_URL: ${{ secrets.LOGO_URL }}
           CONVEX_URL: ${{ secrets.CONVEX_URL }}

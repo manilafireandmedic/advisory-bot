@@ -36,6 +36,8 @@ const CHANNELS = {
   roster: env.CH_ROSTER,
   resignations: env.CH_RESIGNATIONS,
   infractions: env.CH_INFRACTIONS,
+  announcements: env.CH_ANNOUNCEMENTS,
+  general: env.CH_GENERAL,
 };
 const channelFor = (key) => CHANNELS[key] || env.LOG_CHANNEL_ID || '';
 
@@ -81,28 +83,37 @@ function ensureToken() {
   return loginInFlight;
 }
 
-async function list(table) {
+const AUTH_ERR = /session|token|sign.?in|auth|expired|unauthor/i;
+
+/** Calls a website gateway function with the bot's token; signs in again once if the session expired. */
+async function gw(kind, path, args) {
   for (let attempt = 0; attempt < 2; attempt++) {
     const t = await ensureToken();
     try {
-      const rows = await convex('query', 'gw:list', { token: t, table, eq: {}, cols: '*', cap: 1500 });
-      if (!Array.isArray(rows)) throw new Error('session expired');
-      return rows;
+      return await convex(kind, path, { token: t, ...args });
     } catch (e) {
-      // Session likely expired: sign in again once, then retry.
-      if (attempt === 0 && /session|token|sign.?in|auth|expired|unauthor/i.test(e.message)) { token = null; continue; }
+      if (attempt === 0 && AUTH_ERR.test(e.message)) { token = null; continue; }
       throw e;
     }
   }
-  throw new Error('Could not read ' + table);
+  throw new Error('Could not reach ' + path);
 }
+
+async function list(table) {
+  const rows = await gw('query', 'gw:list', { table, eq: {}, cols: '*', cap: 1500 });
+  if (!Array.isArray(rows)) { token = null; throw new Error('session expired'); }
+  return rows;
+}
+const upsert = (table, rows) => gw('mutation', 'gw:upsert', { table, rows });
+const removeRows = (table, ids) => gw('mutation', 'gw:remove', { table, ids });
 
 /* ───────────────────────── State (what we already announced) ───────────────────────── */
 
-let state = { seen: {}, app: {}, kt: {} };
+let state = { seen: {}, app: {}, kt: {}, out: {}, outTry: {} };
 try {
   if (fs.existsSync(STATE_FILE)) state = { ...state, ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) };
 } catch (e) { console.warn('Could not read state file, starting fresh:', e.message); }
+state.out ||= {}; state.outTry ||= {};
 
 function saveState() {
   try {
@@ -301,31 +312,114 @@ let client = null;
 let rest = null; // used in RUN_ONCE mode (posts through Discord's REST API, no gateway login)
 let failures = 0;
 
-/** Returns true when the event is handled (sent, or intentionally skipped), false to retry next poll. */
+/** Low-level send to one channel. Returns { ok, id } or { ok:false, error }. */
+async function deliver(id, embed, content, allowed) {
+  try {
+    if (rest) {
+      const m = await rest.post(Routes.channelMessages(id), { body: { content, embeds: [embed.toJSON()], allowed_mentions: allowed } });
+      return { ok: true, id: m && m.id };
+    }
+    const ch = await client.channels.fetch(id);
+    const m = await ch.send({ content, embeds: [embed], allowedMentions: allowed });
+    return { ok: true, id: m && m.id };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+/** Event logs: returns true when handled (sent, or intentionally skipped), false to retry next poll. */
 async function emit(key, embed) {
   const content = PING_ROLE ? `<@&${PING_ROLE}>` : undefined; // ping on every update
   if (DRY) { console.log(`[DRY → ${key}]`, JSON.stringify({ content, ...embed.toJSON() })); return true; }
   const id = channelFor(key);
   if (!id) { warnOnce('nochan:' + key, `No channel configured for "${key}" events; skipping them.`); return true; }
-  const allowed = PING_ROLE ? { roles: [PING_ROLE] } : { parse: [] };
-  try {
-    if (rest) {
-      await rest.post(Routes.channelMessages(id), { body: { content, embeds: [embed.toJSON()], allowed_mentions: allowed } });
+  const r = await deliver(id, embed, content, PING_ROLE ? { roles: [PING_ROLE] } : { parse: [] });
+  if (!r.ok) { failures++; console.error(`Could not post to ${key} channel (${id}): ${r.error}`); }
+  return r.ok;
+}
+
+/* ───────────────────────── Messages sent from the admin panel ───────────────────────── */
+
+// Channels the admin panel can post to. Only the ones configured for this bot are offered.
+const TARGETS = [
+  ['logs', 'Logs'], ['announcements', 'Announcements'], ['general', 'General'], ['applicants', 'New applicants'],
+  ['knowledge', 'Knowledge tests'], ['interview', 'Interviews'], ['loa', 'LOA'], ['roster', 'Roster updates'],
+  ['resignations', 'Resignations'], ['infractions', 'Infractions'],
+];
+const targetId = (k) => (k === 'logs' ? env.LOG_CHANNEL_ID : CHANNELS[k]) || '';
+
+const KINDS = {
+  announcement: ['ANNOUNCEMENT', COLOR.cyan], notice: ['NOTICE', COLOR.amber],
+  alert: ['ALERT', COLOR.red], update: ['UPDATE', COLOR.green],
+};
+function manualCard(v) {
+  const k = KINDS[v.kind] || KINDS.announcement;
+  return card({
+    tag: k[0], color: k[1], title: clip(v.title, 250) || undefined, lines: [clip(v.body, 3500)],
+    foot: `Posted by ${clip(v.by || 'Admin', 60)}`, at: new Date(v.ts || Date.now()),
+  });
+}
+const parseJson = (x) => { try { const v = JSON.parse(x); return v && typeof v === 'object' ? v : null; } catch { return null; } };
+const MAX_TRIES = 3, FRESH_MS = 24 * 3600e3, KEEP_MS = 3 * 24 * 3600e3;
+
+async function outbox(rows) {
+  if (!rows) return;
+
+  // 1) Tell the panel which channels exist (so its dropdown always matches the bot).
+  const channels = JSON.stringify(TARGETS.filter(([k]) => targetId(k)).map(([k, l]) => ({ k, l })));
+  const cur = rows.find((r) => r.key === 'dc_channels');
+  if (!DRY && (!cur || cur.value !== channels)) {
+    try { await upsert('site_settings', [{ key: 'dc_channels', value: channels }]); }
+    catch (e) { warnOnce('dcch', `Could not share the channel list with the website: ${e.message}`); }
+  }
+
+  // 2) Post messages queued from the panel.
+  const now = Date.now();
+  const queued = rows.filter((r) => typeof r.key === 'string' && r.key.startsWith('dc_out:'))
+    .map((r) => ({ row: r, v: parseJson(r.value) })).filter((x) => x.v)
+    .sort((a, b) => (a.v.ts || 0) - (b.v.ts || 0));
+
+  for (const { row, v } of queued) {
+    if (v.status || state.out[row.key]) continue;            // already handled
+    if (now - (v.ts || 0) > FRESH_MS) continue;               // too old to send now
+
+    const id = targetId(v.ch);
+    let result;
+    if (!id) {
+      result = { status: 'failed', error: `The channel "${v.ch}" is not set up on the bot.` };
     } else {
-      const ch = await client.channels.fetch(id);
-      await ch.send({ content, embeds: [embed], allowedMentions: allowed });
+      const ping = v.ping && PING_ROLE;
+      let r;
+      if (DRY) { console.log(`[DRY → panel:${v.ch}]`, JSON.stringify(manualCard(v).toJSON())); r = { ok: true, id: 'dry' }; }
+      else r = await deliver(id, manualCard(v), ping ? `<@&${PING_ROLE}>` : undefined, ping ? { roles: [PING_ROLE] } : { parse: [] });
+      if (r.ok) result = { status: 'sent', sent_at: now, mid: r.id };
+      else {
+        state.outTry[row.key] = (state.outTry[row.key] || 0) + 1;
+        console.error(`Panel message to "${v.ch}" failed (${state.outTry[row.key]}/${MAX_TRIES}): ${r.error}`);
+        if (state.outTry[row.key] < MAX_TRIES) { failures++; continue; } // retry next poll
+        result = { status: 'failed', error: clip(r.error, 200) };
+      }
     }
-    return true;
-  } catch (e) {
-    failures++;
-    console.error(`Could not post to ${key} channel (${id}): ${e.message}`);
-    return false;
+    state.out[row.key] = 1; // never post it twice, even if the write-back below fails
+    if (!DRY) {
+      try { await upsert('site_settings', [{ key: row.key, value: JSON.stringify({ ...v, ...result }) }]); }
+      catch (e) { warnOnce('dcmark', `Posted, but could not mark the message as sent on the website: ${e.message}`); }
+    }
+  }
+
+  // 3) Tidy up: forget handled messages after 3 days.
+  if (!DRY) {
+    const old = rows.filter((r) => {
+      const v = typeof r.key === 'string' && r.key.startsWith('dc_out:') ? parseJson(r.value) : null;
+      return v && v.status && now - (v.ts || 0) > KEEP_MS && r.id;
+    }).map((r) => r.id);
+    if (old.length) { try { await removeRows('site_settings', old); } catch (e) { warnOnce('dcrm', `Could not clean up old messages: ${e.message}`); } }
   }
 }
 
 /* ───────────────────────── Polling ───────────────────────── */
 
-const TABLES = ['applications', 'knowledge_tests', 'loa', 'roster_updates', 'resignations', 'infractions'];
+const TABLES = ['applications', 'knowledge_tests', 'loa', 'roster_updates', 'resignations', 'infractions', 'site_settings'];
 const statusOf = (r) => r.status || 'pending';
 const statusChannel = (s) => (['interview', 'accepted', 'rejected'].includes(s) ? 'interview' : 'applicants');
 
@@ -403,6 +497,7 @@ async function poll() {
   await simple(data, 'roster_updates', 'roster', E.roster);
   await simple(data, 'resignations', 'resignations', E.resignation);
   await simple(data, 'infractions', 'infractions', E.infraction);
+  await outbox(data.site_settings);
 
   saveState();
 }
