@@ -39,7 +39,7 @@ const CHANNELS = {
 };
 const channelFor = (key) => CHANNELS[key] || env.LOG_CHANNEL_ID || '';
 
-const COLOR = { cyan: 0x26d4e6, green: 0x3ddc97, amber: 0xf5a524, red: 0xff6b78, purple: 0xa78bfa };
+const COLOR = { cyan: 0x26d4e6, green: 0x3ddc97, amber: 0xf5a524, red: 0xff4d5e, purple: 0xa78bfa, blue: 0x5b8def, gold: 0xf7c948, orange: 0xff8a4c, slate: 0x8b97a8 };
 
 /* ───────────────────────── Convex client ───────────────────────── */
 
@@ -125,13 +125,17 @@ function fresh(table, rows) {
   return rows.filter((r) => !state.seen[table][r.id]);
 }
 
-/* ───────────────────────── Embed helpers ───────────────────────── */
+/* ───────────────────────── Embed design ───────────────────────── */
+
+const LOGO = env.LOGO_URL || '';
 
 const clip = (v, n = 1000) => {
   const s = v == null ? '' : String(v).trim();
   return s.length > n ? s.slice(0, n - 1) + '…' : s;
 };
-const dash = (v) => clip(v, 1024) || '—';
+/** Escape Discord markdown so names like Sonny_Baltazar don't turn italic. */
+const esc = (v) => clip(v, 4000).replace(/([\\*_~`|])/g, '\\$1');
+const flat = (v, n) => clip(String(v == null ? '' : v).replace(/\s*\n\s*/g, ' '), n);
 const createdAt = (r) => {
   const d = r && r.created_at != null ? new Date(r.created_at) : null;
   return d && !isNaN(d) ? d : new Date();
@@ -141,99 +145,154 @@ const byTime = (a, b) => createdAt(a) - createdAt(b);
 const answersOf = (app) => (app && app.answers && typeof app.answers === 'object' ? app.answers : {});
 const nameOf = (app) => { const a = answersOf(app); return clip(a.ign || a.name || a.username || 'Unknown applicant', 100); };
 
-/** A few short extra answers (e.g. timezone, application type) so staff get context at a glance. */
-function extraFields(app, max = 4) {
-  const out = [];
+/** "> **Key** · value" line. */
+const row = (k, v, code = false) => {
+  const t = flat(v, 300);
+  return `> **${k}** · ${!t ? '—' : code ? '`' + t.replace(/`/g, "'") + '`' : esc(t)}`;
+};
+/** Multi-line quote block for free text (reasons, notes). */
+const quote = (v, n = 700) => {
+  const t = clip(v, n);
+  return t ? t.split(/\r?\n/).map((l) => `> ${esc(l)}`).join('\n') : '> —';
+};
+const days = (a, b) => {
+  const x = Date.parse(a), y = Date.parse(b);
+  if (isNaN(x) || isNaN(y)) return '';
+  const n = Math.round((y - x) / 864e5) + 1;
+  return n > 0 ? ` (${n} day${n > 1 ? 's' : ''})` : '';
+};
+
+/** Readable names for the application form keys. */
+const LABELS = {
+  pos: 'Position', position: 'Position', agree: 'Agreement', prev: 'Previous experience',
+  other: 'Additional info', extra: 'Message to the team', age: 'Age', timezone: 'Timezone', tz: 'Timezone',
+};
+const label = (k) => LABELS[k] || clip(k.replace(/[_-]+/g, ' ').replace(/^./, (c) => c.toUpperCase()), 40);
+const SKIP_KEYS = new Set(['ign', 'discord', 'password', 'token', 'pos', 'position']);
+
+function details(app) {
+  const lines = [];
   for (const [k, v] of Object.entries(answersOf(app))) {
-    if (['ign', 'discord', 'password', 'token'].includes(k)) continue;
-    if (typeof v === 'string' && v.trim() && v.trim().length <= 60) {
-      out.push({ name: clip(k.replace(/[_-]+/g, ' '), 40), value: v.trim(), inline: true });
-    }
-    if (out.length >= max) break;
+    if (SKIP_KEYS.has(k)) continue;
+    const t = Array.isArray(v) ? v.join(', ') : v != null && typeof v !== 'object' ? String(v) : '';
+    if (!t.trim()) continue;
+    lines.push(`> **${label(k)}** · ${esc(flat(t, 250))}`);
+    if (lines.length >= 8) break;
   }
-  return out;
+  return lines.join('\n');
 }
 
-const mk = (title, color, r) => new EmbedBuilder().setTitle(title).setColor(color).setTimestamp(createdAt(r));
+/** Application progress: 🟢 done · 🔵 current · ⚪ to do. outcome = 'accepted' | 'rejected' once decided. */
+const STEPS = ['Applied', 'Test', 'Review', 'Interview', 'Decision'];
+function tracker(stage, outcome) {
+  const dots = STEPS.map((_, i) => {
+    if (outcome === 'accepted') return '🟢';
+    if (outcome === 'rejected') return i < 4 ? '🟢' : '🔴';
+    return i < stage ? '🟢' : i === stage ? '🔵' : '⚪';
+  }).join('▬');
+  const names = STEPS.map((n, i) => {
+    if (i === 4 && outcome) return `**${outcome === 'accepted' ? 'Accepted' : 'Not selected'}**`;
+    return i === stage && !outcome ? `**${n}**` : n;
+  }).join(' ▸ ');
+  return `${dots}\n-# ${names}`;
+}
+
+/** One consistent card layout for every update. */
+function card({ tag, color, title, lines, stage, outcome, foot, at }) {
+  const body = [...lines];
+  if (stage !== undefined) body.push('', tracker(stage, outcome));
+  const e = new EmbedBuilder()
+    .setColor(color)
+    .setAuthor({ name: `▍${tag}` })
+    .setDescription(body.join('\n').slice(0, 4000))
+    .setFooter({ text: `Advisory Team  •  ${foot}`, ...(LOGO ? { iconURL: LOGO } : {}) })
+    .setTimestamp(at || new Date());
+  if (title) e.setTitle(clip(title, 250));
+  if (LOGO) e.setThumbnail(LOGO);
+  return e;
+}
 
 const E = {
-  newApplicant: (r) => mk('📝 New Applicant', COLOR.cyan, r)
-    .setDescription(`**${nameOf(r)}** just submitted an application.`)
-    .addFields(
-      { name: 'Discord', value: dash(answersOf(r).discord), inline: true },
-      { name: 'Reference', value: `\`${dash(r.ref)}\``, inline: true },
-      ...extraFields(r))
-    .setFooter({ text: 'Status: Under Review' }),
-
-  referred: (r) => mk('👀 For Consideration', COLOR.amber, { created_at: Date.now() })
-    .setDescription(`**${nameOf(r)}** was referred to **${clip(r.referred_to, 80)}** for consideration.`)
-    .addFields({ name: 'Reference', value: `\`${dash(r.ref)}\``, inline: true }),
-
-  ktSent: (k, app) => mk('📨 Knowledge Test Sent', COLOR.amber, k)
-    .setDescription(`A knowledge test was sent to **${app ? nameOf(app) : 'application ' + k.application_id}**.`)
-    .addFields(
-      { name: 'Sent by', value: dash(k.sent_by), inline: true },
-      { name: 'Reference', value: `\`${dash(app && app.ref)}\``, inline: true })
-    .setFooter({ text: 'Status: Pending Knowledge Test' }),
-
-  ktSubmitted: (k, app) => mk('✅ Knowledge Test Submitted', COLOR.green, k)
-    .setDescription(`**${app ? nameOf(app) : 'Application ' + k.application_id}** sent in their knowledge test. It is ready for review.`)
-    .addFields(
-      { name: 'Discord', value: dash(app && answersOf(app).discord), inline: true },
-      { name: 'Reference', value: `\`${dash(app && app.ref)}\``, inline: true })
-    .setFooter({ text: 'Status: Final Review' }),
-
-  status: (r, from, to) => {
-    const v = {
-      interview: ['🎙️ Pending Interview', COLOR.purple, 'was shortlisted and is now **pending interview**.', 'Status: For Interview'],
-      accepted: ['🎉 Applicant Accepted', COLOR.green, 'was **accepted** to the Advisory Team.', 'Status: Accepted'],
-      rejected: ['❌ Applicant Not Selected', COLOR.red, 'was **not selected**.', 'Status: Not Selected'],
-    }[to] || ['🔄 Application Status Changed', COLOR.cyan, `moved from **${from}** to **${to}**.`, `Status: ${to}`];
-    return mk(v[0], v[1], { created_at: Date.now() })
-      .setDescription(`**${nameOf(r)}** ${v[2]}`)
-      .addFields(
-        { name: 'Discord', value: dash(answersOf(r).discord), inline: true },
-        { name: 'Reference', value: `\`${dash(r.ref)}\``, inline: true })
-      .setFooter({ text: v[3] });
+  newApplicant: (r) => {
+    const a = answersOf(r);
+    const pos = a.pos || a.position;
+    const det = details(r);
+    return card({
+      tag: 'NEW APPLICANT', color: COLOR.cyan, title: nameOf(r), foot: 'Applications', at: createdAt(r), stage: 0,
+      lines: [
+        pos ? `Applying for **${esc(flat(pos, 80))}**` : 'Just submitted an application.',
+        '',
+        row('Discord', a.discord),
+        row('Reference', r.ref, true),
+        ...(det ? ['', '**Application details**', det] : []),
+      ],
+    });
   },
 
-  loa: (r) => mk('🏖️ Leave of Absence', COLOR.amber, r)
-    .setDescription(`**${dash(r.ign)}** filed a leave of absence.`)
-    .addFields(
-      { name: 'Discord', value: dash(r.discord), inline: true },
-      { name: 'From', value: dash(r.start_date), inline: true },
-      { name: 'Until', value: r.end_date ? dash(r.end_date) : 'Open-ended', inline: true },
-      { name: 'Reason', value: dash(r.reason) }),
+  referred: (r) => card({
+    tag: 'FOR CONSIDERATION', color: COLOR.amber, title: nameOf(r), foot: 'Applications',
+    lines: [`Referred to **${esc(flat(r.referred_to, 80))}** for consideration.`, '', row('Discord', answersOf(r).discord), row('Reference', r.ref, true)],
+  }),
+
+  ktSent: (k, app) => card({
+    tag: 'KNOWLEDGE TEST  ·  SENT', color: COLOR.amber, title: app ? nameOf(app) : `Application ${k.application_id}`,
+    foot: 'Knowledge Tests', at: createdAt(k), stage: 1,
+    lines: ['A knowledge test is on its way to the applicant.', '', row('Sent by', k.sent_by), row('Reference', app && app.ref, true)],
+  }),
+
+  ktSubmitted: (k, app) => card({
+    tag: 'KNOWLEDGE TEST  ·  SUBMITTED', color: COLOR.green, title: app ? nameOf(app) : `Application ${k.application_id}`,
+    foot: 'Knowledge Tests', stage: 2,
+    lines: ['The applicant sent in their knowledge test. **Ready for review.**', '', row('Discord', app && answersOf(app).discord), row('Reference', app && app.ref, true)],
+  }),
+
+  status: (r, from, to) => {
+    const base = { title: nameOf(r), foot: 'Applications' };
+    const who = [row('Discord', answersOf(r).discord), row('Reference', r.ref, true)];
+    if (to === 'interview') return card({ ...base, tag: 'PENDING INTERVIEW', color: COLOR.purple, stage: 3,
+      lines: ['Shortlisted and now **waiting for an interview**.', '', ...who] });
+    if (to === 'accepted') return card({ ...base, tag: 'APPLICANT ACCEPTED', color: COLOR.green, stage: 4, outcome: 'accepted',
+      lines: ['Accepted to the Advisory Team. Welcome aboard! 🎉', '', ...who] });
+    if (to === 'rejected') return card({ ...base, tag: 'NOT SELECTED', color: COLOR.red, stage: 4, outcome: 'rejected',
+      lines: ['This application was **not selected**.', '', ...who] });
+    return card({ ...base, tag: 'STATUS CHANGED', color: COLOR.cyan,
+      lines: [`Status changed from **${esc(from)}** to **${esc(to)}**.`, '', ...who] });
+  },
+
+  loa: (r) => card({
+    tag: 'LEAVE OF ABSENCE', color: COLOR.blue, title: clip(r.ign || 'Unknown', 100), foot: 'Leave of Absence', at: createdAt(r),
+    lines: [
+      row('Discord', r.discord),
+      row('Period', `${r.start_date || '—'}  →  ${r.end_date || 'Open-ended'}${days(r.start_date, r.end_date)}`),
+      '', '**Reason**', quote(r.reason),
+    ],
+  }),
 
   roster: (r) => {
     const v = {
-      joined: ['➕ Roster Update: Joined', COLOR.green],
-      promotion: ['⬆️ Roster Update: Promotion', COLOR.green],
-      demotion: ['⬇️ Roster Update: Demotion', COLOR.amber],
-      removed: ['➖ Roster Update: Removed', COLOR.red],
-    }[r.type] || ['📋 Roster Update', COLOR.cyan];
-    return mk(v[0], v[1], r)
-      .addFields(
-        { name: 'Member', value: dash(r.ign), inline: true },
-        { name: 'Effective', value: dash(r.effective_on), inline: true },
-        { name: 'Issued by', value: dash(r.issued_by), inline: true },
-        { name: 'Details', value: dash(r.details) });
+      joined: ['ROSTER  ·  JOINED', COLOR.green],
+      promotion: ['ROSTER  ·  PROMOTION', COLOR.gold],
+      demotion: ['ROSTER  ·  DEMOTION', COLOR.orange],
+      removed: ['ROSTER  ·  REMOVED', COLOR.red],
+    }[r.type] || ['ROSTER UPDATE', COLOR.cyan];
+    return card({
+      tag: v[0], color: v[1], title: clip(r.ign || 'Unknown', 100), foot: 'Roster', at: createdAt(r),
+      lines: [row('Effective', r.effective_on), row('Issued by', r.issued_by), '', '**Details**', quote(r.details)],
+    });
   },
 
-  resignation: (r) => mk('👋 Resignation', COLOR.red, r)
-    .setDescription(`**${dash(r.name)}** submitted a resignation.`)
-    .addFields(
-      { name: 'Position', value: dash(r.position), inline: true },
-      { name: 'Status', value: dash(r.status || 'pending'), inline: true },
-      { name: 'Reason', value: dash(r.reason) }),
+  resignation: (r) => card({
+    tag: 'RESIGNATION', color: COLOR.slate, title: clip(r.name || 'Unknown', 100), foot: 'Resignations', at: createdAt(r),
+    lines: [row('Position', r.position), row('Status', r.status || 'pending'), '', '**Reason**', quote(r.reason)],
+  }),
 
-  infraction: (r) => mk('⚠️ Infraction Issued', COLOR.red, r)
-    .setDescription(`**${dash(r.ign)}** received an infraction.`)
-    .addFields(
-      { name: 'Issued by', value: dash(r.issued_by), inline: true },
-      { name: 'Issued on', value: dash(r.issued_on), inline: true },
-      { name: 'Expires', value: r.expires_on ? dash(r.expires_on) : 'Never', inline: true },
-      { name: 'Reason', value: dash(r.reason) }),
+  infraction: (r) => card({
+    tag: 'INFRACTION ISSUED', color: COLOR.red, title: clip(r.ign || 'Unknown', 100), foot: 'Infractions', at: createdAt(r),
+    lines: [
+      row('Issued by', r.issued_by), row('Issued on', r.issued_on), row('Expires', r.expires_on || 'Never'),
+      '', '**Reason**', quote(r.reason),
+    ],
+  }),
 };
 
 /* ───────────────────────── Sending ───────────────────────── */
@@ -243,19 +302,18 @@ let rest = null; // used in RUN_ONCE mode (posts through Discord's REST API, no 
 let failures = 0;
 
 /** Returns true when the event is handled (sent, or intentionally skipped), false to retry next poll. */
-async function emit(key, embed, content) {
-  if (DRY) { console.log(`[DRY → ${key}]`, JSON.stringify(embed.toJSON())); return true; }
+async function emit(key, embed) {
+  const content = PING_ROLE ? `<@&${PING_ROLE}>` : undefined; // ping on every update
+  if (DRY) { console.log(`[DRY → ${key}]`, JSON.stringify({ content, ...embed.toJSON() })); return true; }
   const id = channelFor(key);
   if (!id) { warnOnce('nochan:' + key, `No channel configured for "${key}" events; skipping them.`); return true; }
-  const allowed = content && PING_ROLE ? { roles: [PING_ROLE] } : { parse: [] };
+  const allowed = PING_ROLE ? { roles: [PING_ROLE] } : { parse: [] };
   try {
     if (rest) {
-      await rest.post(Routes.channelMessages(id), {
-        body: { content: content || undefined, embeds: [embed.toJSON()], allowed_mentions: allowed },
-      });
+      await rest.post(Routes.channelMessages(id), { body: { content, embeds: [embed.toJSON()], allowed_mentions: allowed } });
     } else {
       const ch = await client.channels.fetch(id);
-      await ch.send({ content: content || undefined, embeds: [embed], allowedMentions: allowed });
+      await ch.send({ content, embeds: [embed], allowedMentions: allowed });
     }
     return true;
   } catch (e) {
@@ -295,8 +353,7 @@ async function poll() {
     if (first) apps.forEach((r) => { state.app[r.id] = { s: statusOf(r), r: r.referred_to || '' }; });
 
     for (const r of news.sort(byTime)) {
-      const ping = PING_ROLE ? `<@&${PING_ROLE}>` : undefined;
-      if (await emit('applicants', E.newApplicant(r), ping)) {
+      if (await emit('applicants', E.newApplicant(r))) {
         state.seen.applications[r.id] = 1;
         state.app[r.id] = { s: statusOf(r), r: r.referred_to || '' };
       }
